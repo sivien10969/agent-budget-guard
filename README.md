@@ -6,7 +6,13 @@ Agent Budget Guard is a zero-dependency Node.js 20 library and CLI that stops ru
 
 ## Install
 
-Not yet published to npm — install from source (Node.js 20+, zero runtime dependencies):
+Published on npm as `@sivien10969/agent-budget-guard` (Node.js 20+, zero runtime dependencies):
+
+```bash
+npm install @sivien10969/agent-budget-guard
+```
+
+Or install from source:
 
 ```bash
 git clone https://github.com/sivien10969/agent-budget-guard.git
@@ -14,13 +20,10 @@ cd agent-budget-guard
 npm test
 ```
 
-Then import from `./src/index.js`, or vendor the folder into your project.
-The quickstart below uses the package name as it will appear once published to npm.
-
 ## Quickstart
 
 ```js
-import { createBudgetGuard, wrapAgentFunction } from "agent-budget-guard";
+import { createBudgetGuard, wrapAgentFunction } from "@sivien10969/agent-budget-guard";
 
 const guard = createBudgetGuard({
   maxTokens: 100_000,
