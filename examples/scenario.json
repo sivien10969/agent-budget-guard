@@ -1,0 +1,1 @@
+{"limits":{"maxCostUsd":0.5,"maxRepeatedToolCalls":2,"maxTokens":10000,"maxToolCalls":20},"toolCalls":[{"args":{"query":"typed outputs"},"name":"search"}],"usage":[{"costUsd":0.004,"inputTokens":120,"outputTokens":80}]}
