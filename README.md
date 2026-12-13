@@ -54,7 +54,7 @@ When a limit is exceeded, the guard throws `BudgetExceededError` with a structur
 ## CLI
 
 ```bash
-npx agent-budget-guard examples/scenario.json
+node src/cli.js examples/scenario.json
 ```
 
 The CLI exits `0` when the scenario stays within budget and `1` when a guardrail trips.
