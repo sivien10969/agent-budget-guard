@@ -55,11 +55,25 @@ When a limit is exceeded, the guard throws `BudgetExceededError` with a structur
 
 - Token, USD cost, elapsed-time, and tool-call limits
 - Repeated tool-call detection with argument-order-independent fingerprints
+- Cause-dependent failure fingerprints: infrastructure failures (`upstream_down`, `timeout`, `rate_limited`, ...) ignore arguments so rewording cannot bypass the stop, input failures (`bad_query`, ...) include them so a fixed call is a new attempt; a per-tool failure cap backstops cause cycling
 - `wrapAgentFunction` for provider-agnostic model calls
 - JSON audit trail for every usage and tool-call event
 - Capped exponential backoff with jitter
 - CLI scenario runner for CI and policy checks
 - Zero runtime dependencies
+
+## Stopping doomed retries
+
+```js
+guard.recordToolFailure("search", { q: "typed outputs" }, "upstream_down");
+// Rewording the query does not reset the count: same tool, same cause.
+// The 2nd identical failure throws instead of burning another round.
+guard.recordToolFailure("search", { q: "please find typed outputs" }, "upstream_down");
+```
+
+`maxRepeatedFailures` (default `2`) sets when an identical failure trips;
+`maxToolFailures` (default `5`) caps total failures per tool across causes.
+`recordToolSuccess(name)` clears a tool's failure history.
 
 ## CLI
 

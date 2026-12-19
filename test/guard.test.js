@@ -39,3 +39,41 @@ test("wrap records model usage", async () => {
 test("backoff is capped and deterministic with injected random", () => {
   assert.equal(backoffDelay(10, { baseMs: 100, maxMs: 1000, jitter: 0, random: () => 0.5 }), 1000);
 });
+
+test("infrastructure failure fingerprint ignores args: rewording cannot bypass", () => {
+  const guard = createBudgetGuard();
+  guard.recordToolFailure("search", { q: "typed outputs" }, "upstream_down");
+  assert.throws(
+    () => guard.recordToolFailure("search", { q: "please find typed outputs" }, "upstream_down"),
+    /Repeated upstream_down failure/,
+  );
+  assert.equal(guard.audit().events.at(-1).type, "repeated_tool_failure");
+});
+
+test("input failure fingerprint includes args: a fixed query is a new attempt", () => {
+  const guard = createBudgetGuard();
+  guard.recordToolFailure("search", { q: "" }, "bad_query");
+  guard.recordToolFailure("search", { q: "typed outputs" }, "bad_query");
+  assert.throws(
+    () => guard.recordToolFailure("search", { q: "" }, "bad_query"),
+    /Repeated bad_query failure/,
+  );
+});
+
+test("per-tool failure cap backstops cause cycling", () => {
+  const guard = createBudgetGuard({ maxRepeatedFailures: 10, maxToolFailures: 3 });
+  guard.recordToolFailure("search", { q: "a" }, "bad_query");
+  guard.recordToolFailure("search", { q: "b" }, "timeout");
+  assert.throws(
+    () => guard.recordToolFailure("search", { q: "c" }, "bad_query"),
+    /failed 3 times across causes/,
+  );
+});
+
+test("success clears a tool's failure history", () => {
+  const guard = createBudgetGuard();
+  guard.recordToolFailure("search", { q: "x" }, "upstream_down");
+  guard.recordToolSuccess("search");
+  guard.recordToolFailure("search", { q: "y" }, "upstream_down");
+  assert.equal(guard.snapshot().toolFailures, 2);
+});
