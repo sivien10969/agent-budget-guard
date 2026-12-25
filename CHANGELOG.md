@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.0 - 2026-12-25
+- Pre-flight context budgeting: `estimateTokens` (conservative, CJK-aware, documented as an estimate; inject a real tokenizer via `counter`), `planContextBudget` (per-item breakdown with shares, output-token reserve, cheapest drop set — lowest priority, largest first, never `required`), and `guard.checkContext` pricing a pack against the remaining token budget before the call, throwing `BudgetExceededError` with the full plan attached. CLI scenarios accept a `context` block checked before usage/tool calls.
+
 ## 0.2.0 - 2026-12-19
 - Cause-dependent failure fingerprints via `recordToolFailure`/`recordToolSuccess`: infrastructure causes ignore args, input causes include them, per-tool failure cap backstops cause cycling. (Design discussed with Malbolged on dev.to.)
 

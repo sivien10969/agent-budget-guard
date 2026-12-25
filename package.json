@@ -2,7 +2,7 @@
   "bin": {
     "agent-budget-guard": "./src/cli.js"
   },
-  "description": "Budget, loop, and audit guardrails for AI agents and LLM tool calls.",
+  "description": "Budget, loop, and audit guardrails for AI agents: pre-flight context token budgeting, repeated-call and doomed-retry detection.",
   "engines": {
     "node": ">=20"
   },
@@ -22,5 +22,5 @@
     "test": "node --test"
   },
   "type": "module",
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

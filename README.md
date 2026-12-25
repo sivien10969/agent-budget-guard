@@ -61,6 +61,7 @@ When a limit is exceeded, the guard throws `BudgetExceededError` with a structur
 - Capped exponential backoff with jitter
 - CLI scenario runner for CI and policy checks
 - Zero runtime dependencies
+- Pre-flight context budgeting: price a context pack before sending it, with an output-token reserve and a cheapest-drop plan when over
 
 ## Stopping doomed retries
 
@@ -74,6 +75,33 @@ guard.recordToolFailure("search", { q: "please find typed outputs" }, "upstream_
 `maxRepeatedFailures` (default `2`) sets when an identical failure trips;
 `maxToolFailures` (default `5`) caps total failures per tool across causes.
 `recordToolSuccess(name)` clears a tool's failure history.
+
+## Pre-flight context budgeting
+
+Recording usage after the call tells you what you spent. `checkContext`
+prices the *next* pack against what is left, before you send it:
+
+```js
+const plan = guard.checkContext(
+  [
+    { name: "system", text: systemPrompt, required: true },
+    { name: "repo-dump", tokens: 2_800, priority: 0 },
+    { name: "issue-thread", tokens: 900, priority: 5 },
+  ],
+  { reserveOutputTokens: 1_000 },
+);
+// Over budget? Throws BudgetExceededError with plan.dropCandidates:
+// the lowest-priority, largest items to drop first. `required` items
+// are never suggested. Pass throwOnExceed: false to inspect instead.
+```
+
+`estimateTokens(text)` is a conservative estimate (~4 chars/token, CJK
+~1 token/char), not a tokenizer — inject `counter` with a real BPE
+tokenizer when exact counts matter. `planContextBudget(items, opts)` is
+the pure function underneath, usable without a guard. CLI scenarios
+accept a `context: { items, reserveOutputTokens }` block, checked before
+any usage or tool calls. See `examples/context-budget.js`.
+
 
 ## CLI
 

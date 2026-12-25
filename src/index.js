@@ -31,6 +31,72 @@ export function backoffDelay(attempt, { baseMs = 250, maxMs = 30_000, jitter = 0
   return Math.round(capped - spread + random() * spread * 2);
 }
 
+
+// Pre-flight context budgeting: estimate before the call, not after the
+// bill. The default estimator is deliberately conservative and documented
+// as an estimate, not a tokenizer: CJK characters count ~1 token each,
+// other text ~4 characters per token. Pass `counter` (e.g. a real BPE
+// tokenizer) when exact counts matter.
+export function estimateTokens(text) {
+  if (typeof text !== "string") throw new TypeError("text must be a string");
+  let cjk = 0, other = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3040 && code <= 0x30ff) || (code >= 0xac00 && code <= 0xd7af)) cjk += 1;
+    else other += 1;
+  }
+  return cjk + Math.ceil(other / 4);
+}
+
+// Plan a context pack against a token ceiling. Items are
+// { name, text } or { name, tokens }, with optional priority (higher is
+// kept longer) and required (never suggested for dropping). Returns a
+// per-item breakdown sorted by size and, when over budget, the cheapest
+// drop set: lowest priority first, largest first within a priority, so
+// the fewest low-value items are sacrificed to fit.
+export function planContextBudget(items, { maxTokens, reserveOutputTokens = 0, counter = estimateTokens } = {}) {
+  if (!Array.isArray(items)) throw new TypeError("items must be an array");
+  if (!Number.isFinite(maxTokens) || maxTokens < 0) throw new TypeError("maxTokens must be a non-negative finite number");
+  if (!Number.isFinite(reserveOutputTokens) || reserveOutputTokens < 0) throw new TypeError("reserveOutputTokens must be a non-negative finite number");
+  const priced = items.map((item, index) => {
+    const tokens = item.tokens ?? counter(item.text ?? "");
+    if (!Number.isFinite(tokens) || tokens < 0) throw new TypeError(`item ${item.name ?? index} has invalid tokens`);
+    return { name: item.name ?? `item-${index}`, tokens, priority: item.priority ?? 0, required: Boolean(item.required) };
+  });
+  const totalTokens = priced.reduce((sum, i) => sum + i.tokens, 0);
+  const availableTokens = Math.max(0, maxTokens - reserveOutputTokens);
+  const overBy = Math.max(0, totalTokens - availableTokens);
+  const breakdown = [...priced]
+    .sort((a, b) => b.tokens - a.tokens)
+    .map((i) => ({ ...i, share: totalTokens ? +(i.tokens / totalTokens).toFixed(4) : 0 }));
+  const dropCandidates = [];
+  if (overBy > 0) {
+    let freed = 0;
+    const droppable = priced.filter((i) => !i.required)
+      .sort((a, b) => a.priority - b.priority || b.tokens - a.tokens);
+    for (const item of droppable) {
+      if (freed >= overBy) break;
+      dropCandidates.push(item.name);
+      freed += item.tokens;
+    }
+    var fitsAfterDrops = freed >= overBy;
+    var keptTokens = totalTokens - freed;
+  }
+  return {
+    ok: overBy === 0,
+    totalTokens,
+    maxTokens,
+    reserveOutputTokens,
+    availableTokens,
+    remainingTokens: Math.max(0, availableTokens - totalTokens),
+    overBy,
+    items: breakdown,
+    dropCandidates,
+    fitsAfterDrops: overBy === 0 ? true : fitsAfterDrops,
+    keptTokens: overBy === 0 ? totalTokens : keptTokens,
+  };
+}
+
 export function createBudgetGuard(options = {}) {
   const limits = {
     maxTokens: options.maxTokens ?? Infinity,
@@ -118,6 +184,20 @@ export function createBudgetGuard(options = {}) {
       }
       toolFailureTotals.delete(name);
       return record("tool_success", "Tool success recorded", { tool: name });
+    },
+    // Pre-flight: price a context pack against the remaining token
+    // budget (or an explicit ceiling) before sending it. Throws
+    // BudgetExceededError with the full plan attached when over.
+    checkContext(items, { maxTokens, reserveOutputTokens = 0, counter, throwOnExceed = true } = {}) {
+      checkTime();
+      const ceiling = maxTokens ?? (Number.isFinite(limits.maxTokens) ? limits.maxTokens - state.tokens : undefined);
+      if (ceiling === undefined) throw new TypeError("checkContext needs maxTokens or a guard maxTokens limit");
+      const plan = planContextBudget(items, { maxTokens: ceiling, reserveOutputTokens, counter });
+      if (!plan.ok && throwOnExceed) {
+        fail("context_budget", `Context pack is ${plan.overBy} tokens over budget; drop candidates: ${plan.dropCandidates.join(", ") || "none (required items alone exceed it)"}`, { plan });
+      }
+      record("context_check", plan.ok ? "Context pack fits budget" : "Context pack over budget", { plan });
+      return plan;
     },
     check: checkTime,
     backoff: (attempt, overrides) => backoffDelay(attempt, { ...options.backoff, ...overrides }),

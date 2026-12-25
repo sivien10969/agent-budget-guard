@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { backoffDelay, BudgetExceededError, createBudgetGuard, wrapAgentFunction } from "../src/index.js";
+import { backoffDelay, BudgetExceededError, createBudgetGuard, estimateTokens, planContextBudget, wrapAgentFunction } from "../src/index.js";
 
 test("tracks tokens and cost", () => {
   const guard = createBudgetGuard({ maxTokens: 100, maxCostUsd: 1 });
@@ -76,4 +76,58 @@ test("success clears a tool's failure history", () => {
   guard.recordToolSuccess("search");
   guard.recordToolFailure("search", { q: "y" }, "upstream_down");
   assert.equal(guard.snapshot().toolFailures, 2);
+});
+
+test("estimateTokens is conservative for CJK and ~4 chars/token otherwise", () => {
+  assert.equal(estimateTokens(""), 0);
+  assert.equal(estimateTokens("abcdefgh"), 2);
+  assert.equal(estimateTokens("你好世界"), 4);
+  assert.throws(() => estimateTokens(42), TypeError);
+});
+
+test("planContextBudget reserves output tokens and breaks down by item", () => {
+  const plan = planContextBudget(
+    [{ name: "system", tokens: 100, required: true }, { name: "docs", tokens: 300 }],
+    { maxTokens: 1000, reserveOutputTokens: 200 },
+  );
+  assert.equal(plan.ok, true);
+  assert.equal(plan.availableTokens, 800);
+  assert.equal(plan.remainingTokens, 400);
+  assert.equal(plan.items[0].name, "docs");
+  assert.equal(plan.items[0].share, 0.75);
+});
+
+test("over-budget plan drops lowest priority, largest first, never required", () => {
+  const plan = planContextBudget(
+    [
+      { name: "system", tokens: 500, required: true },
+      { name: "keep", tokens: 300, priority: 10 },
+      { name: "logs", tokens: 400, priority: 0 },
+      { name: "notes", tokens: 200, priority: 0 },
+    ],
+    { maxTokens: 1000 },
+  );
+  assert.equal(plan.ok, false);
+  assert.equal(plan.overBy, 400);
+  assert.deepEqual(plan.dropCandidates, ["logs"]);
+  assert.equal(plan.fitsAfterDrops, true);
+  assert.equal(plan.keptTokens, 1000);
+});
+
+test("required items alone over budget cannot fit by dropping", () => {
+  const plan = planContextBudget([{ name: "system", tokens: 2000, required: true }], { maxTokens: 1000 });
+  assert.equal(plan.fitsAfterDrops, false);
+  assert.deepEqual(plan.dropCandidates, []);
+});
+
+test("checkContext prices against remaining guard budget and throws with plan", () => {
+  const guard = createBudgetGuard({ maxTokens: 1000 });
+  guard.recordUsage({ tokens: 600 });
+  const plan = guard.checkContext([{ name: "prompt", tokens: 300 }], { reserveOutputTokens: 50 });
+  assert.equal(plan.ok, true);
+  assert.throws(
+    () => guard.checkContext([{ name: "prompt", tokens: 500 }]),
+    (e) => e instanceof BudgetExceededError && e.event.type === "context_budget" && e.event.plan.overBy === 100,
+  );
+  assert.equal(guard.checkContext([{ name: "x", tokens: 9999 }], { throwOnExceed: false }).ok, false);
 });
