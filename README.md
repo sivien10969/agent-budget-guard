@@ -1,8 +1,37 @@
 # Agent Budget Guard
 
-Budget, loop, and audit guardrails for AI agents and LLM tool calls.
+[![CI](https://github.com/sivien10969/agent-budget-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/sivien10969/agent-budget-guard/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/%40sivien10969%2Fagent-budget-guard)](https://www.npmjs.com/package/@sivien10969/agent-budget-guard)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](package.json)
 
-Agent Budget Guard is a zero-dependency Node.js 20 library and CLI that stops runaway agents before they burn tokens, money, time, or tool calls. It detects repeated tool calls, emits structured audit events, and provides exponential-backoff recommendations for retries.
+**Price the context pack before you send it — not after the bill arrives.**
+
+Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 15 tests, no API key, no telemetry.
+
+## How it works
+
+Most budget checks run *after* a call and tell you what you already spent. This guard also runs *before* the call: `checkContext` prices the next context pack against what is left of your budget, reserves room for the model's output, and — when the pack is over — names the cheapest items to drop first (lowest priority, largest first; `required` items are never suggested).
+
+In the bundled example (`node examples/context-budget.js`), a 3,860-token pack is 860 tokens over the available budget, and one item — `repo-dump`, 2,800 tokens, 72.5% of the pack — is the obvious cut. You see that before sending, not on the invoice.
+
+The same guard then watches the run itself: token / USD / time / tool-call limits, repeated-call detection, doomed-retry stopping (rewording a failed query does not reset the count), and a JSON audit trail for every event.
+
+## Pick your entry point
+
+| You want to… | Start with |
+| --- | --- |
+| Stop a context pack from blowing the remaining budget | `guard.checkContext(items, { reserveOutputTokens })` |
+| Cap tokens, cost, time, or tool calls for a whole run | `createBudgetGuard({ maxTokens, maxCostUsd, … })` |
+| Stop an agent retrying a call that keeps failing the same way | `guard.recordToolFailure(tool, args, cause)` |
+| Wrap any provider's model call with accounting | `wrapAgentFunction(fn, guard, extractUsage)` |
+| Check a budget policy in CI without running an agent | `npx @sivien10969/agent-budget-guard scenario.json` |
+
+## What the numbers mean
+
+- Token counts from `estimateTokens` are a conservative estimate (~4 chars/token, CJK ~1 token/char), **not** a tokenizer — inject `counter` with a real BPE tokenizer when exact counts matter.
+- `share` is an item's fraction of the pack, so the biggest cost driver is visible at a glance.
+- `fitsAfterDrops: false` means even dropping everything droppable cannot fit the pack — the guard says so instead of pretending.
 
 ## Install
 
