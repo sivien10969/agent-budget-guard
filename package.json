@@ -2,7 +2,7 @@
   "bin": {
     "agent-budget-guard": "./src/cli.js"
   },
-  "description": "Budget, loop, and audit guardrails for AI agents: pre-flight context token budgeting, repeated-call and doomed-retry detection.",
+  "description": "Budget, loop, and audit guardrails for AI agents: pre-flight context token budgeting, repeated-call and doomed-retry detection, and a no-new-state progress fuse that stops spend after progress stops.",
   "engines": {
     "node": ">=20"
   },
@@ -19,8 +19,9 @@
   "scripts": {
     "cli:example": "node src/cli.js examples/scenario.json",
     "example": "node examples/basic.js",
-    "test": "node --test"
+    "test": "node --test",
+    "example:progress": "node examples/no-progress.js"
   },
   "type": "module",
-  "version": "0.3.0"
+  "version": "0.4.0"
 }

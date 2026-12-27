@@ -131,3 +131,47 @@ test("checkContext prices against remaining guard budget and throws with plan", 
   );
   assert.equal(guard.checkContext([{ name: "x", tokens: 9999 }], { throwOnExceed: false }).ok, false);
 });
+
+test("recordStep: only a never-seen state counts as progress (A-B-A oscillates)", () => {
+  const guard = createBudgetGuard({ maxStepsWithoutProgress: 3 });
+  guard.recordStep({ state: "a", tokens: 100 });
+  guard.recordStep({ state: "b", tokens: 100 });
+  guard.recordStep({ state: "a", tokens: 100 });
+  guard.recordStep({ state: "b", tokens: 100 });
+  assert.throws(
+    () => guard.recordStep({ state: "a", tokens: 100 }),
+    (e) => e instanceof BudgetExceededError && e.event.type === "no_progress" && e.event.progress.distinctStates === 2,
+  );
+});
+
+test("progressReport names the share spent after the last new state", () => {
+  const guard = createBudgetGuard();
+  guard.recordStep({ state: { tests: 3 }, tokens: 2000, costUsd: 0.02 });
+  guard.recordStep({ state: { tests: 3 }, tokens: 6000, costUsd: 0.06 });
+  const report = guard.progressReport();
+  assert.equal(report.tokensWithoutProgress, 6000);
+  assert.equal(report.tokensAfterLastProgressShare, 0.75);
+  assert.equal(report.costAfterLastProgressShare, 0.75);
+  assert.equal(report.lastProgressStep, 1);
+});
+
+test("token/cost no-progress budgets trip independently of step count", () => {
+  const byTokens = createBudgetGuard({ maxTokensWithoutProgress: 5000 });
+  byTokens.recordStep({ state: "x", tokens: 100 });
+  assert.throws(() => byTokens.recordStep({ state: "x", tokens: 6000 }), /tokens spent since the last new state/);
+  const byCost = createBudgetGuard({ maxCostWithoutProgressUsd: 0.5 });
+  byCost.recordStep({ state: "x", costUsd: 0.1 });
+  assert.throws(() => byCost.recordStep({ state: "x", costUsd: 0.6 }), /spent since the last new state/);
+});
+
+test("a new state resets the fuse; resetProgress starts a new phase", () => {
+  const guard = createBudgetGuard({ maxStepsWithoutProgress: 2 });
+  guard.recordStep({ state: "a" });
+  guard.recordStep({ state: "a" });
+  guard.recordStep({ state: "b" });
+  guard.recordStep({ state: "b" });
+  guard.resetProgress();
+  guard.recordStep({ state: "a" });
+  assert.equal(guard.progressReport().stepsWithoutProgress, 0);
+  assert.throws(() => guard.recordStep({}), TypeError);
+});

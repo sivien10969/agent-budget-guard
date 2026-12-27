@@ -109,6 +109,11 @@ export function createBudgetGuard(options = {}) {
     // Per-tool backstop across all causes, so cycling causes cannot reset
     // the count forever.
     maxToolFailures: options.maxToolFailures ?? 5,
+    // No-new-state fuse (opt-in): stop when steps stop reaching states
+    // the run has not seen before, however the agent rewords them.
+    maxStepsWithoutProgress: options.maxStepsWithoutProgress ?? Infinity,
+    maxTokensWithoutProgress: options.maxTokensWithoutProgress ?? Infinity,
+    maxCostWithoutProgressUsd: options.maxCostWithoutProgressUsd ?? Infinity,
   };
   const now = options.now ?? Date.now;
   const startedAt = now();
@@ -116,6 +121,8 @@ export function createBudgetGuard(options = {}) {
   const seen = new Map();
   const failureCounts = new Map();
   const toolFailureTotals = new Map();
+  const seenStates = new Set();
+  const progress = { steps: 0, distinctStates: 0, stepsWithoutProgress: 0, tokensWithoutProgress: 0, costWithoutProgressUsd: 0, stepTokens: 0, stepCostUsd: 0, lastProgressStep: 0 };
   const events = [];
 
   const snapshot = () => ({ ...state, elapsedMs: now() - startedAt, limits: { ...limits } });
@@ -184,6 +191,64 @@ export function createBudgetGuard(options = {}) {
       }
       toolFailureTotals.delete(name);
       return record("tool_success", "Tool success recorded", { tool: name });
+    },
+    // Progress accounting: a step counts as progress only when it reaches
+    // a state this run has not seen before (state is any JSON-able value:
+    // a file hash, a test-result summary, a checklist snapshot). Reaching
+    // an old state again — including A-B-A-B oscillation — is spend
+    // without progress. The report names what share of step spend came
+    // after the last new state, so a fuse trip preserves the partial
+    // picture instead of just an error.
+    progressReport() {
+      return {
+        ...progress,
+        tokensAfterLastProgressShare: progress.stepTokens ? +(progress.tokensWithoutProgress / progress.stepTokens).toFixed(4) : 0,
+        costAfterLastProgressShare: progress.stepCostUsd ? +(progress.costWithoutProgressUsd / progress.stepCostUsd).toFixed(4) : 0,
+      };
+    },
+    recordStep({ state: stepState, tokens = 0, costUsd = 0 } = {}) {
+      checkTime();
+      if (stepState === undefined) throw new TypeError("recordStep needs a state (any JSON-able value)");
+      if (!Number.isFinite(tokens) || tokens < 0) throw new TypeError("tokens must be a non-negative finite number");
+      if (!Number.isFinite(costUsd) || costUsd < 0) throw new TypeError("costUsd must be a non-negative finite number");
+      progress.steps += 1;
+      progress.stepTokens += tokens;
+      progress.stepCostUsd += costUsd;
+      const key = fingerprint(stepState);
+      const isNew = !seenStates.has(key);
+      if (isNew) {
+        seenStates.add(key);
+        progress.distinctStates += 1;
+        progress.stepsWithoutProgress = 0;
+        progress.tokensWithoutProgress = 0;
+        progress.costWithoutProgressUsd = 0;
+        progress.lastProgressStep = progress.steps;
+      } else {
+        progress.stepsWithoutProgress += 1;
+        progress.tokensWithoutProgress += tokens;
+        progress.costWithoutProgressUsd += costUsd;
+      }
+      const report = this.progressReport();
+      if (!isNew && progress.stepsWithoutProgress >= limits.maxStepsWithoutProgress) {
+        fail("no_progress", `${progress.stepsWithoutProgress} steps without reaching a new state; stopping instead of spending on`, { progress: report });
+      }
+      if (!isNew && progress.tokensWithoutProgress > limits.maxTokensWithoutProgress) {
+        fail("no_progress_token_budget", `${progress.tokensWithoutProgress} tokens spent since the last new state; stopping`, { progress: report });
+      }
+      if (!isNew && progress.costWithoutProgressUsd > limits.maxCostWithoutProgressUsd) {
+        fail("no_progress_cost_budget", `$${progress.costWithoutProgressUsd} spent since the last new state; stopping`, { progress: report });
+      }
+      return record("step", isNew ? "Step reached a new state" : "Step reached no new state", { progress: report });
+    },
+    // Start a new phase: previously seen states count as progress again.
+    resetProgress() {
+      seenStates.clear();
+      progress.distinctStates = 0;
+      progress.stepsWithoutProgress = 0;
+      progress.tokensWithoutProgress = 0;
+      progress.costWithoutProgressUsd = 0;
+      progress.lastProgressStep = progress.steps;
+      return record("progress_reset", "Progress tracking reset for a new phase", { progress: this.progressReport() });
     },
     // Pre-flight: price a context pack against the remaining token
     // budget (or an explicit ceiling) before sending it. Throws

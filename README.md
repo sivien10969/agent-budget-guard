@@ -7,7 +7,7 @@
 
 **Price the context pack before you send it — not after the bill arrives.**
 
-Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 15 tests, no API key, no telemetry.
+Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 19 tests, no API key, no telemetry.
 
 ## How it works
 
@@ -25,6 +25,7 @@ The same guard then watches the run itself: token / USD / time / tool-call limit
 | Cap tokens, cost, time, or tool calls for a whole run | `createBudgetGuard({ maxTokens, maxCostUsd, … })` |
 | Stop an agent retrying a call that keeps failing the same way | `guard.recordToolFailure(tool, args, cause)` |
 | Wrap any provider's model call with accounting | `wrapAgentFunction(fn, guard, extractUsage)` |
+| Stop spend after the agent stops reaching new states | `guard.recordStep({ state, tokens, costUsd })` |
 | Check a budget policy in CI without running an agent | `npx @sivien10969/agent-budget-guard scenario.json` |
 
 ## What the numbers mean
@@ -91,6 +92,7 @@ When a limit is exceeded, the guard throws `BudgetExceededError` with a structur
 - CLI scenario runner for CI and policy checks
 - Zero runtime dependencies
 - Pre-flight context budgeting: price a context pack before sending it, with an output-token reserve and a cheapest-drop plan when over
+- No-new-state progress fuse: only a never-seen state counts as progress, so A-B-A-B oscillation trips step/token/cost limits on spend since the last new state
 
 ## Stopping doomed retries
 
@@ -131,6 +133,30 @@ the pure function underneath, usable without a guard. CLI scenarios
 accept a `context: { items, reserveOutputTokens }` block, checked before
 any usage or tool calls. See `examples/context-budget.js`.
 
+
+## No-new-state progress fuse
+
+A run can stay under every budget while going nowhere: re-checking the
+same files, re-running the same failing tests, oscillating between two
+states. `recordStep` counts a step as progress only when it reaches a
+state this run has not seen before — `state` is any JSON-able snapshot
+(a test-result summary, a file hash, a checklist):
+
+```js
+const guard = createBudgetGuard({ maxStepsWithoutProgress: 3, maxTokensWithoutProgress: 20_000 });
+guard.recordStep({ state: { tests: "3 failing" }, tokens: 2_000, costUsd: 0.02 });
+guard.recordStep({ state: { tests: "1 failing" }, tokens: 2_000, costUsd: 0.02 });
+// Reaching either state again is spend without progress. The fuse
+// throws BudgetExceededError with the progress report attached, so the
+// partial picture survives the stop.
+```
+
+`guard.progressReport()` reports steps, distinct states, and the
+token/cost share spent after the last new state
+(`tokensAfterLastProgressShare`) — the number that tells you whether a
+run earned its bill. `guard.resetProgress()` starts a new phase where
+previously seen states count as progress again. CLI scenarios accept a
+`steps[]` block. See `examples/no-progress.js`.
 
 ## CLI
 
