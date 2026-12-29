@@ -175,3 +175,56 @@ test("a new state resets the fuse; resetProgress starts a new phase", () => {
   assert.equal(guard.progressReport().stepsWithoutProgress, 0);
   assert.throws(() => guard.recordStep({}), TypeError);
 });
+
+import { ApprovalError } from "../src/index.js";
+
+test("approval binding: $120 covers $119.99 once, second refund denied", () => {
+  const guard = createBudgetGuard();
+  const a = guard.grantApproval({ action: "refund", amountUsd: 120, payee: "cust-1" });
+  const receipt = guard.redeemApproval(a.id, { action: "refund", amountUsd: 119.99, payee: "cust-1", idempotencyKey: "r1" });
+  assert.equal(receipt.remainingUsd, 0.01);
+  assert.throws(
+    () => guard.redeemApproval(a.id, { action: "refund", amountUsd: 119.99, payee: "cust-1", idempotencyKey: "r2" }),
+    (e) => e instanceof ApprovalError && e.event.type === "approval_exhausted",
+  );
+});
+
+test("same idempotency key replays the receipt without redeeming twice", () => {
+  const guard = createBudgetGuard();
+  const a = guard.grantApproval({ action: "refund", amountUsd: 120 });
+  guard.redeemApproval(a.id, { action: "refund", amountUsd: 50, idempotencyKey: "k" });
+  const replay = guard.redeemApproval(a.id, { action: "refund", amountUsd: 50, idempotencyKey: "k" });
+  assert.equal(replay.idempotentReplay, true);
+  assert.equal(guard.approvalReport()[0].redeemedUsd, 50);
+});
+
+test("cumulative amount cannot exceed the ceiling across uses", () => {
+  const guard = createBudgetGuard();
+  const a = guard.grantApproval({ action: "spend", amountUsd: 100, maxUses: 5 });
+  guard.redeemApproval(a.id, { action: "spend", amountUsd: 60 });
+  assert.throws(() => guard.redeemApproval(a.id, { action: "spend", amountUsd: 41 }), /ceiling/);
+  assert.equal(guard.redeemApproval(a.id, { action: "spend", amountUsd: 40 }).remainingUsd, 0);
+});
+
+test("action and payee mismatches are denied", () => {
+  const guard = createBudgetGuard();
+  const a = guard.grantApproval({ action: "refund", amountUsd: 10, payee: "cust-1" });
+  assert.throws(() => guard.redeemApproval(a.id, { action: "transfer", amountUsd: 10, payee: "cust-1" }), /is for refund/);
+  assert.throws(() => guard.redeemApproval(a.id, { action: "refund", amountUsd: 10, payee: "cust-2" }), /bound to payee/);
+});
+
+test("expired and unknown approvals are denied (injected clock)", () => {
+  let time = 1_000_000;
+  const guard = createBudgetGuard({ now: () => time });
+  const a = guard.grantApproval({ action: "refund", amountUsd: 10, ttlMs: 60_000 });
+  time += 61_000;
+  assert.throws(() => guard.redeemApproval(a.id, { action: "refund", amountUsd: 10 }), /expired/);
+  assert.throws(() => guard.redeemApproval("approval-99", { action: "refund" }), /Unknown approval/);
+});
+
+test("grantApproval validates its bounds", () => {
+  const guard = createBudgetGuard();
+  assert.throws(() => guard.grantApproval({ amountUsd: 10 }), TypeError);
+  assert.throws(() => guard.grantApproval({ action: "x", amountUsd: -1 }), TypeError);
+  assert.throws(() => guard.grantApproval({ action: "x", maxUses: 0 }), TypeError);
+});

@@ -1,3 +1,11 @@
+export class ApprovalError extends Error {
+  constructor(event) {
+    super(event.message);
+    this.name = "ApprovalError";
+    this.event = event;
+  }
+}
+
 export class BudgetExceededError extends Error {
   constructor(event) {
     super(event.message);
@@ -97,6 +105,13 @@ export function planContextBudget(items, { maxTokens, reserveOutputTokens = 0, c
   };
 }
 
+const approvalView = (a) => ({
+  id: a.id, action: a.action, amountUsd: a.amountUsd, payee: a.payee,
+  maxUses: a.maxUses, uses: a.uses, redeemedUsd: a.redeemedUsd,
+  remainingUsd: a.amountUsd === null ? null : +(a.amountUsd - a.redeemedUsd).toFixed(10),
+  grantedAt: a.grantedAt, expiresAt: a.expiresAt,
+});
+
 export function createBudgetGuard(options = {}) {
   const limits = {
     maxTokens: options.maxTokens ?? Infinity,
@@ -124,6 +139,8 @@ export function createBudgetGuard(options = {}) {
   const seenStates = new Set();
   const progress = { steps: 0, distinctStates: 0, stepsWithoutProgress: 0, tokensWithoutProgress: 0, costWithoutProgressUsd: 0, stepTokens: 0, stepCostUsd: 0, lastProgressStep: 0 };
   const events = [];
+  const approvals = new Map();
+  let approvalSeq = 0;
 
   const snapshot = () => ({ ...state, elapsedMs: now() - startedAt, limits: { ...limits } });
   const record = (type, message, details = {}) => {
@@ -263,6 +280,70 @@ export function createBudgetGuard(options = {}) {
       }
       record("context_check", plan.ok ? "Context pack fits budget" : "Context pack over budget", { plan });
       return plan;
+    },
+    // Approval binding: a human "yes" is not a boolean. An approval is
+    // bound to one action, an amount ceiling, an optional payee, an
+    // expiry, and a use count (default 1). Redeeming checks every bound
+    // field; the cumulative redeemed amount can never exceed the
+    // ceiling, so a $120 approval covers $119.99 once — and a retry
+    // with a new idempotency key is a second refund, not a replay.
+    // A retry with the SAME idempotency key returns the original
+    // receipt without redeeming again (safe network retry).
+    grantApproval({ action, amountUsd, payee, ttlMs, expiresAt, maxUses = 1 } = {}) {
+      if (!action || typeof action !== "string") throw new TypeError("grantApproval needs an action string");
+      if (amountUsd !== undefined && (!Number.isFinite(amountUsd) || amountUsd < 0)) throw new TypeError("amountUsd must be a non-negative finite number");
+      if (!Number.isInteger(maxUses) || maxUses < 1) throw new TypeError("maxUses must be a positive integer");
+      const grantedAt = now();
+      const expiry = expiresAt !== undefined ? new Date(expiresAt).getTime()
+        : ttlMs !== undefined ? grantedAt + ttlMs : Infinity;
+      if (Number.isNaN(expiry)) throw new TypeError("expiresAt must be a valid date");
+      approvalSeq += 1;
+      const approval = {
+        id: `approval-${approvalSeq}`,
+        action, amountUsd: amountUsd ?? null, payee: payee ?? null,
+        maxUses, uses: 0, redeemedUsd: 0,
+        grantedAt: new Date(grantedAt).toISOString(),
+        expiresAt: expiry === Infinity ? null : new Date(expiry).toISOString(),
+        receipts: new Map(),
+      };
+      approvals.set(approval.id, approval);
+      record("approval_granted", `Approval granted for ${action}`, { approval: approvalView(approval) });
+      return approvalView(approval);
+    },
+    redeemApproval(id, { action, amountUsd = 0, payee, idempotencyKey } = {}) {
+      const approval = approvals.get(id);
+      const deny = (type, message) => { throw new ApprovalError(record(type, message, { approvalId: id })); };
+      if (!approval) deny("approval_unknown", `Unknown approval ${id}`);
+      if (idempotencyKey && approval.receipts.has(idempotencyKey)) {
+        return { ...approval.receipts.get(idempotencyKey), idempotentReplay: true };
+      }
+      if (approval.expiresAt && now() > new Date(approval.expiresAt).getTime())
+        deny("approval_expired", `Approval ${id} expired at ${approval.expiresAt}`);
+      if (action !== approval.action)
+        deny("approval_action_mismatch", `Approval ${id} is for ${approval.action}, not ${action}`);
+      if (approval.payee !== null && payee !== approval.payee)
+        deny("approval_payee_mismatch", `Approval ${id} is bound to payee ${approval.payee}, not ${payee}`);
+      if (!Number.isFinite(amountUsd) || amountUsd < 0) throw new TypeError("amountUsd must be a non-negative finite number");
+      if (approval.uses >= approval.maxUses)
+        deny("approval_exhausted", `Approval ${id} already used ${approval.uses}/${approval.maxUses} times; a new attempt needs a new approval`);
+      if (approval.amountUsd !== null && approval.redeemedUsd + amountUsd > approval.amountUsd)
+        deny("approval_amount_exceeded", `Approval ${id} ceiling $${approval.amountUsd}: $${approval.redeemedUsd} already redeemed, $${amountUsd} would exceed it`);
+      approval.uses += 1;
+      approval.redeemedUsd = +(approval.redeemedUsd + amountUsd).toFixed(10);
+      const receipt = {
+        approvalId: id, action, amountUsd, payee: payee ?? null,
+        uses: approval.uses, maxUses: approval.maxUses,
+        redeemedUsd: approval.redeemedUsd,
+        remainingUsd: approval.amountUsd === null ? null : +(approval.amountUsd - approval.redeemedUsd).toFixed(10),
+        idempotentReplay: false,
+        redeemedAt: new Date(now()).toISOString(),
+      };
+      if (idempotencyKey) approval.receipts.set(idempotencyKey, receipt);
+      record("approval_redeemed", `Approval ${id} redeemed for ${action}`, { receipt });
+      return receipt;
+    },
+    approvalReport() {
+      return [...approvals.values()].map(approvalView);
     },
     check: checkTime,
     backoff: (attempt, overrides) => backoffDelay(attempt, { ...options.backoff, ...overrides }),

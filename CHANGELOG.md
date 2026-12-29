@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.5.0 - 2026-12-29
+- Approval binding: `guard.grantApproval({ action, amountUsd, payee, ttlMs/expiresAt, maxUses })` binds a human "yes" to one action, an amount ceiling, an optional payee, an expiry, and a use count (default 1). `guard.redeemApproval(id, { action, amountUsd, payee, idempotencyKey })` checks every bound field: cumulative redeemed amount can never exceed the ceiling (a $120 approval covers $119.99 once, remaining $0.01), a retry with the same idempotency key returns the original receipt without redeeming again, and a new attempt after the use count is spent throws `ApprovalError` instead of paying twice. `guard.approvalReport()` lists bound approvals and what is left. CLI scenarios accept an `approvals[]` block. See `examples/approval-binding.js`.
+
 ## 0.4.0 - 2026-12-27
 - No-new-state progress fuse: `guard.recordStep({ state, tokens, costUsd })` counts a step as progress only when it reaches a state the run has not seen before (A-B-A-B oscillation is spend without progress, however reworded). Opt-in limits `maxStepsWithoutProgress`, `maxTokensWithoutProgress`, and `maxCostWithoutProgressUsd` throw `BudgetExceededError` with the full progress report attached; `guard.progressReport()` names the token/cost share spent after the last new state, and `guard.resetProgress()` starts a new phase. CLI scenarios accept a `steps[]` block. See `examples/no-progress.js`.
 

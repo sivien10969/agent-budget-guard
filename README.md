@@ -7,7 +7,7 @@
 
 **Price the context pack before you send it — not after the bill arrives.**
 
-Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 19 tests, no API key, no telemetry.
+Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 25 tests, no API key, no telemetry.
 
 ## How it works
 
@@ -26,6 +26,7 @@ The same guard then watches the run itself: token / USD / time / tool-call limit
 | Stop an agent retrying a call that keeps failing the same way | `guard.recordToolFailure(tool, args, cause)` |
 | Wrap any provider's model call with accounting | `wrapAgentFunction(fn, guard, extractUsage)` |
 | Stop spend after the agent stops reaching new states | `guard.recordStep({ state, tokens, costUsd })` |
+| Bind a human approval to amount, payee, and one use | `guard.grantApproval({ action, amountUsd, payee })` |
 | Check a budget policy in CI without running an agent | `npx @sivien10969/agent-budget-guard scenario.json` |
 
 ## What the numbers mean
@@ -92,6 +93,7 @@ When a limit is exceeded, the guard throws `BudgetExceededError` with a structur
 - CLI scenario runner for CI and policy checks
 - Zero runtime dependencies
 - Pre-flight context budgeting: price a context pack before sending it, with an output-token reserve and a cheapest-drop plan when over
+- Approval binding: a human "yes" bound to action, amount ceiling, payee, expiry, and use count; idempotent retries replay the receipt, new attempts after the count is spent are denied
 - No-new-state progress fuse: only a never-seen state counts as progress, so A-B-A-B oscillation trips step/token/cost limits on spend since the last new state
 
 ## Stopping doomed retries
@@ -157,6 +159,26 @@ token/cost share spent after the last new state
 run earned its bill. `guard.resetProgress()` starts a new phase where
 previously seen states count as progress again. CLI scenarios accept a
 `steps[]` block. See `examples/no-progress.js`.
+
+## Approval binding
+
+A human approval is not a boolean. "Yes, refund $120" does not mean
+"refund $119.99 twice on retry", and it does not cover a different
+payee. `grantApproval` binds the yes to its exact terms; `redeemApproval`
+checks every one before the money moves:
+
+```js
+const approval = guard.grantApproval({ action: "refund", amountUsd: 120, payee: "cust-1", ttlMs: 15 * 60_000 });
+guard.redeemApproval(approval.id, { action: "refund", amountUsd: 119.99, payee: "cust-1", idempotencyKey: "refund-42" });
+// Same idempotency key again (network retry): same receipt, no second refund.
+// New key, wrong payee, over the ceiling, or after expiry: ApprovalError.
+```
+
+The ceiling is cumulative across uses (`maxUses` defaults to 1), so
+partial redemptions cannot sum past what was approved.
+`guard.approvalReport()` shows what each approval has left. CLI
+scenarios accept an `approvals[]` block. See
+`examples/approval-binding.js`.
 
 ## CLI
 
