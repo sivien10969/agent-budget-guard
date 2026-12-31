@@ -112,6 +112,11 @@ const approvalView = (a) => ({
   grantedAt: a.grantedAt, expiresAt: a.expiresAt,
 });
 
+const reservationView = (r) => ({
+  id: r.id, label: r.label, tokens: r.tokens, costUsd: r.costUsd,
+  status: r.status, createdAt: r.createdAt, expiresAt: r.expiresAt,
+});
+
 export function createBudgetGuard(options = {}) {
   const limits = {
     maxTokens: options.maxTokens ?? Infinity,
@@ -141,8 +146,30 @@ export function createBudgetGuard(options = {}) {
   const events = [];
   const approvals = new Map();
   let approvalSeq = 0;
+  const reservations = new Map();
+  const reservationKeys = new Map();
+  let reservationSeq = 0;
 
-  const snapshot = () => ({ ...state, elapsedMs: now() - startedAt, limits: { ...limits } });
+  const heldTotals = () => {
+    let tokens = 0, costUsd = 0;
+    for (const r of reservations.values()) {
+      if (r.status !== "held") continue;
+      tokens += r.tokens;
+      costUsd = +(costUsd + r.costUsd).toFixed(10);
+    }
+    return { tokens, costUsd };
+  };
+  const availableBudget = () => {
+    const held = heldTotals();
+    return {
+      heldTokens: held.tokens,
+      heldCostUsd: held.costUsd,
+      availableTokens: limits.maxTokens === Infinity ? Infinity : limits.maxTokens - state.tokens - held.tokens,
+      availableCostUsd: limits.maxCostUsd === Infinity ? Infinity : +(limits.maxCostUsd - state.costUsd - held.costUsd).toFixed(10),
+    };
+  };
+
+  const snapshot = () => ({ ...state, ...availableBudget(), elapsedMs: now() - startedAt, limits: { ...limits } });
   const record = (type, message, details = {}) => {
     const event = { type, message, at: new Date(now()).toISOString(), ...details, usage: snapshot() };
     events.push(event);
@@ -272,7 +299,7 @@ export function createBudgetGuard(options = {}) {
     // BudgetExceededError with the full plan attached when over.
     checkContext(items, { maxTokens, reserveOutputTokens = 0, counter, throwOnExceed = true } = {}) {
       checkTime();
-      const ceiling = maxTokens ?? (Number.isFinite(limits.maxTokens) ? limits.maxTokens - state.tokens : undefined);
+      const ceiling = maxTokens ?? (Number.isFinite(limits.maxTokens) ? limits.maxTokens - state.tokens - heldTotals().tokens : undefined);
       if (ceiling === undefined) throw new TypeError("checkContext needs maxTokens or a guard maxTokens limit");
       const plan = planContextBudget(items, { maxTokens: ceiling, reserveOutputTokens, counter });
       if (!plan.ok && throwOnExceed) {
@@ -344,6 +371,128 @@ export function createBudgetGuard(options = {}) {
     },
     approvalReport() {
       return [...approvals.values()].map(approvalView);
+    },
+    // Shared-budget reservations: check-then-spend is a race. Six agents
+    // that each read "enough left" and then spend will overspend a pool
+    // none of them individually exceeded. reserve() checks AND holds in
+    // one synchronous step — no await in between, so no other worker in
+    // this process can slip through the gap — and the hold counts
+    // against availability immediately. commitReservation() settles the
+    // actual spend and frees the difference; releaseReservation() frees
+    // the whole hold. Holds carry a TTL (a lease): an expired hold frees
+    // its budget instead of blocking the pool forever, and committing an
+    // expired hold is denied — re-reserve first. Scope, honestly: this
+    // is atomic within one process sharing one guard. Workers in
+    // separate processes need the same reserve/commit protocol against
+    // a shared store; a per-process guard cannot see their holds.
+    reserve({ tokens = 0, costUsd = 0, ttlMs, label, idempotencyKey } = {}) {
+      checkTime();
+      if (!Number.isFinite(tokens) || tokens < 0) throw new TypeError("tokens must be a non-negative finite number");
+      if (!Number.isFinite(costUsd) || costUsd < 0) throw new TypeError("costUsd must be a non-negative finite number");
+      if (tokens === 0 && costUsd === 0) throw new TypeError("reserve needs tokens and/or costUsd above zero");
+      if (ttlMs !== undefined && (!Number.isFinite(ttlMs) || ttlMs <= 0)) throw new TypeError("ttlMs must be a positive finite number");
+      this.sweepReservations();
+      if (idempotencyKey && reservationKeys.has(idempotencyKey)) {
+        const existing = reservations.get(reservationKeys.get(idempotencyKey));
+        if (existing && (existing.status === "held" || existing.status === "committed")) {
+          return { ...reservationView(existing), idempotentReplay: true };
+        }
+      }
+      const available = availableBudget();
+      if (tokens > available.availableTokens || costUsd > available.availableCostUsd) {
+        fail("reservation_exceeded",
+          `Reservation denied: asked ${tokens} tokens / $${costUsd}, available ${available.availableTokens === Infinity ? "unbounded" : available.availableTokens} tokens / $${available.availableCostUsd === Infinity ? "unbounded" : available.availableCostUsd} (committed ${state.tokens} tokens / $${state.costUsd}, held ${available.heldTokens} tokens / $${available.heldCostUsd})`,
+          { requested: { tokens, costUsd }, ...available });
+      }
+      reservationSeq += 1;
+      const reservation = {
+        id: `reservation-${reservationSeq}`,
+        label: label ?? null, tokens, costUsd,
+        status: "held",
+        createdAt: new Date(now()).toISOString(),
+        expiresAt: ttlMs === undefined ? null : new Date(now() + ttlMs).toISOString(),
+        receipt: null,
+      };
+      reservations.set(reservation.id, reservation);
+      if (idempotencyKey) reservationKeys.set(idempotencyKey, reservation.id);
+      record("reservation_held", `Reserved ${tokens} tokens / $${costUsd}`, { reservation: reservationView(reservation) });
+      return { ...reservationView(reservation), idempotentReplay: false };
+    },
+    commitReservation(id, { tokens, costUsd } = {}) {
+      checkTime();
+      this.sweepReservations();
+      const reservation = reservations.get(id);
+      if (!reservation) fail("reservation_unknown", `Unknown reservation ${id}`, { reservationId: id });
+      if (reservation.status === "committed") return { ...reservation.receipt, idempotentReplay: true };
+      if (reservation.status === "released") fail("reservation_commit_released", `Reservation ${id} was released; reserve again before spending`, { reservationId: id });
+      if (reservation.status === "expired") fail("reservation_commit_expired", `Reservation ${id} expired at ${reservation.expiresAt}; reserve again before spending`, { reservationId: id });
+      const actualTokens = tokens ?? reservation.tokens;
+      const actualCostUsd = costUsd ?? reservation.costUsd;
+      if (!Number.isFinite(actualTokens) || actualTokens < 0) throw new TypeError("tokens must be a non-negative finite number");
+      if (!Number.isFinite(actualCostUsd) || actualCostUsd < 0) throw new TypeError("costUsd must be a non-negative finite number");
+      // Settling above the hold is allowed only out of genuinely free
+      // budget (available plus this hold itself); otherwise the hold
+      // stays in place so the caller can commit within it or release.
+      const available = availableBudget();
+      if (actualTokens > available.availableTokens + reservation.tokens
+        || actualCostUsd > +(available.availableCostUsd + reservation.costUsd).toFixed(10)) {
+        fail("reservation_commit_exceeded",
+          `Commit of ${actualTokens} tokens / $${actualCostUsd} exceeds reservation ${id} (${reservation.tokens} tokens / $${reservation.costUsd}) plus free budget; hold kept`,
+          { reservationId: id, requested: { tokens: actualTokens, costUsd: actualCostUsd }, ...available });
+      }
+      reservation.status = "committed";
+      state.tokens += actualTokens;
+      state.costUsd = +(state.costUsd + actualCostUsd).toFixed(10);
+      reservation.receipt = {
+        reservationId: id, label: reservation.label, status: "committed",
+        reservedTokens: reservation.tokens, reservedCostUsd: reservation.costUsd,
+        committedTokens: actualTokens, committedCostUsd: actualCostUsd,
+        freedTokens: reservation.tokens - actualTokens,
+        freedCostUsd: +(reservation.costUsd - actualCostUsd).toFixed(10),
+        idempotentReplay: false,
+        committedAt: new Date(now()).toISOString(),
+      };
+      record("reservation_committed", `Reservation ${id} settled at ${actualTokens} tokens / $${actualCostUsd}`, { receipt: reservation.receipt });
+      return reservation.receipt;
+    },
+    releaseReservation(id) {
+      this.sweepReservations();
+      const reservation = reservations.get(id);
+      if (!reservation) fail("reservation_unknown", `Unknown reservation ${id}`, { reservationId: id });
+      if (reservation.status === "committed") fail("reservation_release_committed", `Reservation ${id} already committed; settled spend cannot be released`, { reservationId: id });
+      if (reservation.status === "released" || reservation.status === "expired") {
+        return { ...reservationView(reservation), idempotentReplay: true };
+      }
+      reservation.status = "released";
+      record("reservation_released", `Reservation ${id} released (${reservation.tokens} tokens / $${reservation.costUsd} freed)`, { reservation: reservationView(reservation) });
+      return { ...reservationView(reservation), idempotentReplay: false };
+    },
+    // Expire stale holds so a crashed worker cannot block the pool.
+    // Called automatically by reserve/commit/release; exposed for
+    // periodic sweeping. Returns the reservations that just expired.
+    sweepReservations() {
+      const expired = [];
+      for (const reservation of reservations.values()) {
+        if (reservation.status === "held" && reservation.expiresAt && now() > new Date(reservation.expiresAt).getTime()) {
+          reservation.status = "expired";
+          expired.push(reservationView(reservation));
+          record("reservation_expired", `Reservation ${reservation.id} expired; ${reservation.tokens} tokens / $${reservation.costUsd} freed`, { reservation: reservationView(reservation) });
+        }
+      }
+      return expired;
+    },
+    reservationReport() {
+      this.sweepReservations();
+      const available = availableBudget();
+      return {
+        committedTokens: state.tokens,
+        committedCostUsd: state.costUsd,
+        heldTokens: available.heldTokens,
+        heldCostUsd: available.heldCostUsd,
+        availableTokens: available.availableTokens === Infinity ? null : available.availableTokens,
+        availableCostUsd: available.availableCostUsd === Infinity ? null : available.availableCostUsd,
+        reservations: [...reservations.values()].map(reservationView),
+      };
     },
     check: checkTime,
     backoff: (attempt, overrides) => backoffDelay(attempt, { ...options.backoff, ...overrides }),

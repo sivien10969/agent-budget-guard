@@ -2,7 +2,7 @@
   "bin": {
     "agent-budget-guard": "./src/cli.js"
   },
-  "description": "Budget, loop, and audit guardrails for AI agents: pre-flight context token budgeting, approval binding (amount/payee/idempotency/expiry), repeated-call and doomed-retry detection, and a no-new-state progress fuse.",
+  "description": "Budget, loop, and audit guardrails for AI agents: pre-flight context token budgeting, atomic shared-budget reservations (reserve/commit/release), approval binding (amount/payee/idempotency/expiry), repeated-call and doomed-retry detection, and a no-new-state progress fuse.",
   "engines": {
     "node": ">=20"
   },
@@ -21,8 +21,9 @@
     "example": "node examples/basic.js",
     "test": "node --test",
     "example:progress": "node examples/no-progress.js",
-    "example:approval": "node examples/approval-binding.js"
+    "example:approval": "node examples/approval-binding.js",
+    "example:shared-budget": "node examples/shared-budget.js"
   },
   "type": "module",
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

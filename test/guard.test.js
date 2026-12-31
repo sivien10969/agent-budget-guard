@@ -228,3 +228,91 @@ test("grantApproval validates its bounds", () => {
   assert.throws(() => guard.grantApproval({ action: "x", amountUsd: -1 }), TypeError);
   assert.throws(() => guard.grantApproval({ action: "x", maxUses: 0 }), TypeError);
 });
+
+test("six workers sharing one pool cannot all pass check-then-spend", () => {
+  const guard = createBudgetGuard({ maxCostUsd: 6 });
+  let granted = 0, denied = 0;
+  for (let worker = 1; worker <= 6; worker += 1) {
+    try { guard.reserve({ costUsd: 2, label: `worker-${worker}` }); granted += 1; }
+    catch (error) { assert.ok(error instanceof BudgetExceededError); denied += 1; }
+  }
+  assert.equal(granted, 3);
+  assert.equal(denied, 3);
+  const report = guard.reservationReport();
+  assert.equal(report.heldCostUsd, 6);
+  assert.equal(report.availableCostUsd, 0);
+});
+
+test("committing under the hold frees the difference for the next worker", () => {
+  const guard = createBudgetGuard({ maxCostUsd: 6 });
+  const a = guard.reserve({ costUsd: 2 });
+  guard.reserve({ costUsd: 2 });
+  guard.reserve({ costUsd: 2 });
+  assert.throws(() => guard.reserve({ costUsd: 0.5 }), /Reservation denied/);
+  const receipt = guard.commitReservation(a.id, { costUsd: 1.8 });
+  assert.equal(receipt.freedCostUsd, 0.2);
+  assert.equal(guard.reservationReport().availableCostUsd, 0.2);
+  guard.reserve({ costUsd: 0.2 });
+  assert.equal(guard.reservationReport().availableCostUsd, 0);
+});
+
+test("commit is idempotent; settled spend cannot be released", () => {
+  const guard = createBudgetGuard({ maxTokens: 1000 });
+  const hold = guard.reserve({ tokens: 400 });
+  const receipt = guard.commitReservation(hold.id, { tokens: 350 });
+  assert.equal(receipt.freedTokens, 50);
+  const replay = guard.commitReservation(hold.id, { tokens: 350 });
+  assert.equal(replay.idempotentReplay, true);
+  assert.equal(guard.snapshot().tokens, 350);
+  assert.throws(() => guard.releaseReservation(hold.id), /already committed/);
+});
+
+test("committing above the hold needs genuinely free budget, else the hold stays", () => {
+  const guard = createBudgetGuard({ maxCostUsd: 5 });
+  const a = guard.reserve({ costUsd: 2 });
+  guard.reserve({ costUsd: 3 });
+  assert.throws(() => guard.commitReservation(a.id, { costUsd: 2.5 }), /hold kept/);
+  assert.equal(guard.reservationReport().reservations[0].status, "held");
+  const receipt = guard.commitReservation(a.id, { costUsd: 2 });
+  assert.equal(receipt.committedCostUsd, 2);
+});
+
+test("release frees the hold and replays; committing a released hold is denied", () => {
+  const guard = createBudgetGuard({ maxCostUsd: 2 });
+  const hold = guard.reserve({ costUsd: 2 });
+  assert.equal(guard.releaseReservation(hold.id).status, "released");
+  assert.equal(guard.releaseReservation(hold.id).idempotentReplay, true);
+  assert.equal(guard.reservationReport().availableCostUsd, 2);
+  assert.throws(() => guard.commitReservation(hold.id), /was released/);
+});
+
+test("expired holds free the pool and cannot be committed (injected clock)", () => {
+  let time = 1_000_000;
+  const guard = createBudgetGuard({ maxCostUsd: 2, now: () => time });
+  const hold = guard.reserve({ costUsd: 2, ttlMs: 60_000 });
+  time += 61_000;
+  assert.throws(() => guard.commitReservation(hold.id), /expired/);
+  assert.equal(guard.reservationReport().availableCostUsd, 2);
+  guard.reserve({ costUsd: 2 });
+  assert.equal(guard.audit().events.filter((e) => e.type === "reservation_expired").length, 1);
+});
+
+test("reserve idempotency key replays the same hold instead of double-holding", () => {
+  const guard = createBudgetGuard({ maxCostUsd: 3 });
+  const first = guard.reserve({ costUsd: 2, idempotencyKey: "job-7" });
+  const replay = guard.reserve({ costUsd: 2, idempotencyKey: "job-7" });
+  assert.equal(replay.id, first.id);
+  assert.equal(replay.idempotentReplay, true);
+  assert.equal(guard.reservationReport().heldCostUsd, 2);
+});
+
+test("reserve validates input; unknown reservations are denied; held tokens shrink checkContext", () => {
+  const guard = createBudgetGuard({ maxTokens: 1000 });
+  assert.throws(() => guard.reserve({}), TypeError);
+  assert.throws(() => guard.reserve({ tokens: -1 }), TypeError);
+  assert.throws(() => guard.commitReservation("reservation-99"), /Unknown reservation/);
+  guard.reserve({ tokens: 600 });
+  const plan = guard.checkContext([{ name: "pack", tokens: 500 }], { throwOnExceed: false });
+  assert.equal(plan.ok, false);
+  assert.equal(plan.overBy, 100);
+});

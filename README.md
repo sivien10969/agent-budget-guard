@@ -7,7 +7,7 @@
 
 **Price the context pack before you send it — not after the bill arrives.**
 
-Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 25 tests, no API key, no telemetry.
+Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 33 tests, no API key, no telemetry.
 
 ## How it works
 
@@ -27,6 +27,7 @@ The same guard then watches the run itself: token / USD / time / tool-call limit
 | Wrap any provider's model call with accounting | `wrapAgentFunction(fn, guard, extractUsage)` |
 | Stop spend after the agent stops reaching new states | `guard.recordStep({ state, tokens, costUsd })` |
 | Bind a human approval to amount, payee, and one use | `guard.grantApproval({ action, amountUsd, payee })` |
+| Stop parallel workers overspending one shared pool | `guard.reserve({ costUsd, ttlMs })` then `commitReservation` / `releaseReservation` |
 | Check a budget policy in CI without running an agent | `npx @sivien10969/agent-budget-guard scenario.json` |
 
 ## What the numbers mean
@@ -94,6 +95,7 @@ When a limit is exceeded, the guard throws `BudgetExceededError` with a structur
 - Zero runtime dependencies
 - Pre-flight context budgeting: price a context pack before sending it, with an output-token reserve and a cheapest-drop plan when over
 - Approval binding: a human "yes" bound to action, amount ceiling, payee, expiry, and use count; idempotent retries replay the receipt, new attempts after the count is spent are denied
+- Shared-budget reservations: `reserve` checks and holds in one synchronous step so parallel workers cannot all pass check-then-spend; `commitReservation` settles actual spend and frees the difference, holds expire on a TTL lease instead of blocking the pool
 - No-new-state progress fuse: only a never-seen state counts as progress, so A-B-A-B oscillation trips step/token/cost limits on spend since the last new state
 
 ## Stopping doomed retries
@@ -179,6 +181,40 @@ partial redemptions cannot sum past what was approved.
 `guard.approvalReport()` shows what each approval has left. CLI
 scenarios accept an `approvals[]` block. See
 `examples/approval-binding.js`.
+
+## Shared-budget reservations
+
+Six agents sharing one budget can still overspend it: each reads
+"enough left", each spends, none individually broke the limit.
+Check-then-spend is a race. `reserve` checks **and holds** in one
+synchronous step — no `await` in between — and the hold counts against
+availability immediately:
+
+```js
+const guard = createBudgetGuard({ maxCostUsd: 6 });
+const hold = guard.reserve({ costUsd: 2, label: "worker-1", ttlMs: 60_000 });
+// ... do the work, then settle what it actually cost:
+guard.commitReservation(hold.id, { costUsd: 1.8 }); // frees the $0.20 difference
+// Or give the hold back untouched: guard.releaseReservation(hold.id);
+```
+
+In the bundled example (`node examples/shared-budget.js`), six workers
+each ask a $6 pool for $2: three are granted, three are denied with the
+committed/held/available breakdown, and settling worker-1 at $1.80
+frees $0.20. Committing above the hold is allowed only out of genuinely
+free budget — otherwise the hold stays in place. Commits and releases
+are idempotent, `reserve` accepts an `idempotencyKey` so a retrying
+worker replays its own hold instead of double-holding, and a hold past
+its `ttlMs` lease expires and frees the pool (committing an expired
+hold is denied; reserve again). `guard.reservationReport()` shows
+committed, held, and available at any moment, and held tokens shrink
+the `checkContext` ceiling too.
+
+Honest scope: this is atomic within one process sharing one guard.
+Workers in separate processes need the same reserve/commit protocol
+against a shared store — a per-process guard cannot see their holds.
+CLI scenarios accept a `reservations[]` block of
+`{ op: "reserve" | "commit" | "release", label, ... }` steps.
 
 ## CLI
 
