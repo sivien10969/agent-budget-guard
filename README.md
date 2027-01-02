@@ -5,9 +5,51 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](package.json)
 
-**Price the context pack before you send it — not after the bill arrives.**
+**Six workers, one $6 pool, each asks for $2. A prompt that says
+"don't overspend" lets all six through. This guard lets three through
+and denies three — before the money is spent, not after the bill arrives.**
 
-Budget, loop, and audit guardrails for AI agents and LLM tool calls. Zero runtime dependencies, Node.js 20+, 33 tests, no API key, no telemetry.
+Budget, loop, and audit guardrails for AI agents and LLM tool calls.
+**33 tests · zero runtime dependencies · Node.js 20+ · no API key ·
+no telemetry** — every number below comes from the bundled examples;
+re-run them yourself.
+
+## Install (30 seconds)
+
+```bash
+npm install @sivien10969/agent-budget-guard
+```
+
+> The official package is the scoped `@sivien10969/agent-budget-guard`.
+> The unscoped `agent-budget-guard` on npm is a different project —
+> check the scope before you install.
+
+## See it deny (30 seconds)
+
+```bash
+git clone https://github.com/sivien10969/agent-budget-guard.git
+cd agent-budget-guard
+node examples/shared-budget.js
+```
+
+Real output from that example (six workers, one $6 pool, $2 each):
+
+```text
+worker-1: reserved $2 (reservation-1)
+worker-2: reserved $2 (reservation-2)
+worker-3: reserved $2 (reservation-3)
+worker-4: denied — Reservation denied: asked 0 tokens / $2, available unbounded tokens / $0 (committed 0 tokens / $0, held 0 tokens / $6)
+worker-5: denied — ...
+worker-6: denied — ...
+pool: {"committedCostUsd":1.8,"heldCostUsd":4,"availableCostUsd":0.2}
+```
+
+Check-then-spend is a race: every worker reads "enough left", every
+worker spends, nobody individually broke the limit. `reserve` checks
+**and holds** in one synchronous step, `commitReservation` settles what
+the work actually cost (worker-1 above settled at $1.80 and freed the
+$0.20 difference), and holds expire on a TTL lease instead of blocking
+the pool forever.
 
 ## How it works
 
@@ -30,27 +72,20 @@ The same guard then watches the run itself: token / USD / time / tool-call limit
 | Stop parallel workers overspending one shared pool | `guard.reserve({ costUsd, ttlMs })` then `commitReservation` / `releaseReservation` |
 | Check a budget policy in CI without running an agent | `npx @sivien10969/agent-budget-guard scenario.json` |
 
+## Sister tools
+
+Same author, same idea — deterministic checks around the agent, not
+another prompt asking it to behave:
+
+- [mcp-context-auditor](https://github.com/sivien10969/mcp-context-auditor) — audit MCP context bloat, risky tools, and schema drift before they burn your context window
+- [agent-skill-guard](https://github.com/sivien10969/agent-skill-guard) — scan skill and instruction files before you install them
+- [llm-regression-kit](https://github.com/sivien10969/llm-regression-kit) — catch the gap between what your agent claimed and what the output proves, in CI
+
 ## What the numbers mean
 
 - Token counts from `estimateTokens` are a conservative estimate (~4 chars/token, CJK ~1 token/char), **not** a tokenizer — inject `counter` with a real BPE tokenizer when exact counts matter.
 - `share` is an item's fraction of the pack, so the biggest cost driver is visible at a glance.
 - `fitsAfterDrops: false` means even dropping everything droppable cannot fit the pack — the guard says so instead of pretending.
-
-## Install
-
-Published on npm as `@sivien10969/agent-budget-guard` (Node.js 20+, zero runtime dependencies):
-
-```bash
-npm install @sivien10969/agent-budget-guard
-```
-
-Or install from source:
-
-```bash
-git clone https://github.com/sivien10969/agent-budget-guard.git
-cd agent-budget-guard
-npm test
-```
 
 ## Quickstart
 
